@@ -1,9 +1,10 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use kestrel_core::{
-    hash_bearer_token, normalize_and_validate_sku, validate_delta_qty, validate_node_id,
-    validate_non_empty_text, InventoryItemDto, InventoryResponse, Item, NodeBalanceDto, NodeRole,
-    PullResponse, PushRequest, PushResponse, RejectedEventDto,
+    hash_bearer_token, normalize_and_validate_sku, validate_delta_qty, validate_ed25519_public_key,
+    validate_node_id, validate_non_empty_text, verify_push_signature, InventoryItemDto,
+    InventoryResponse, Item, NodeBalanceDto, NodeRole, PullResponse, PushRequest, PushResponse,
+    RejectedEventDto, SignatureStatus,
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -23,6 +24,7 @@ pub struct NodeRecord {
     pub node_id: String,
     pub name: String,
     pub role: NodeRole,
+    pub public_key: Option<String>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -49,21 +51,27 @@ pub async fn create_node(
     raw_node_id: &str,
     raw_name: &str,
     role: NodeRole,
+    raw_public_key: Option<&str>,
 ) -> Result<(NodeRecord, String)> {
     let node_id = validate_node_id(raw_node_id)?;
     let name = validate_non_empty_text("name", raw_name, 128)?;
+    let public_key = match raw_public_key {
+        Some(pk) if !pk.trim().is_empty() => Some(validate_ed25519_public_key(pk)?),
+        _ => None,
+    };
     let raw_token = generate_bearer_token();
     let token_hash = hash_bearer_token(&raw_token);
 
     let row = sqlx::query(
-        "INSERT INTO nodes (node_id, name, role, token_hash)
-         VALUES ($1, $2, $3, $4)
-         RETURNING node_id, name, role, last_seen_at, revoked_at, created_at",
+        "INSERT INTO nodes (node_id, name, role, token_hash, public_key)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING node_id, name, role, public_key, last_seen_at, revoked_at, created_at",
     )
     .bind(&node_id)
     .bind(&name)
     .bind(role.as_str())
     .bind(&token_hash)
+    .bind(&public_key)
     .fetch_one(pool)
     .await
     .map_err(|e| match e {
@@ -76,9 +84,39 @@ pub async fn create_node(
     Ok((row_to_node_record(&row)?, raw_token))
 }
 
+pub async fn set_node_public_key(
+    pool: &PgPool,
+    raw_node_id: &str,
+    raw_public_key: &str,
+) -> Result<String> {
+    let node_id = validate_node_id(raw_node_id)?;
+    let public_key = validate_ed25519_public_key(raw_public_key)?;
+
+    let res = sqlx::query("UPDATE nodes SET public_key = $1 WHERE node_id = $2")
+        .bind(&public_key)
+        .bind(&node_id)
+        .execute(pool)
+        .await?;
+
+    if res.rows_affected() == 0 {
+        bail!("node '{node_id}' not found");
+    }
+
+    Ok(public_key)
+}
+
+pub async fn get_node_public_key(pool: &PgPool, raw_node_id: &str) -> Result<Option<String>> {
+    let node_id = validate_node_id(raw_node_id)?;
+    let row = sqlx::query("SELECT public_key FROM nodes WHERE node_id = $1")
+        .bind(&node_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.and_then(|r| r.get::<Option<String>, _>("public_key")))
+}
+
 pub async fn list_nodes(pool: &PgPool) -> Result<Vec<NodeRecord>> {
     let rows = sqlx::query(
-        "SELECT node_id, name, role, last_seen_at, revoked_at, created_at
+        "SELECT node_id, name, role, public_key, last_seen_at, revoked_at, created_at
          FROM nodes
          ORDER BY created_at ASC, node_id ASC",
     )
@@ -93,13 +131,11 @@ pub async fn rotate_node_token(pool: &PgPool, raw_node_id: &str) -> Result<Strin
     let raw_token = generate_bearer_token();
     let token_hash = hash_bearer_token(&raw_token);
 
-    let res = sqlx::query(
-        "UPDATE nodes SET token_hash = $1, revoked_at = NULL WHERE node_id = $2",
-    )
-    .bind(&token_hash)
-    .bind(&node_id)
-    .execute(pool)
-    .await?;
+    let res = sqlx::query("UPDATE nodes SET token_hash = $1, revoked_at = NULL WHERE node_id = $2")
+        .bind(&token_hash)
+        .bind(&node_id)
+        .execute(pool)
+        .await?;
 
     if res.rows_affected() == 0 {
         bail!("node '{node_id}' not found");
@@ -128,6 +164,7 @@ fn row_to_node_record(row: &sqlx::postgres::PgRow) -> Result<NodeRecord> {
         node_id: row.get("node_id"),
         name: row.get("name"),
         role: NodeRole::from_str(&role_str)?,
+        public_key: row.get("public_key"),
         last_seen_at: row.get("last_seen_at"),
         revoked_at: row.get("revoked_at"),
         created_at: row.get("created_at"),
@@ -136,34 +173,55 @@ fn row_to_node_record(row: &sqlx::postgres::PgRow) -> Result<NodeRecord> {
 
 /// Idempotently ingests a batch of events (and optional catalog items) inside a single PostgreSQL TX.
 /// Resolves offline-created items canonically by SKU so FK constraints never deadlock.
+/// When `preverified_signature` is Some(true), skips re-checking PushRequest Ed25519 signature
+/// (used after verifying a Sneakernet ExportEnvelope signature directly).
 pub async fn ingest_push_batch(
     pool: &PgPool,
     payload: &PushRequest,
+    preverified_signature: Option<bool>,
 ) -> std::result::Result<PushResponse, HubError> {
     let node_id = validate_node_id(&payload.node_id)?;
 
     let mut tx = pool.begin().await?;
 
-    // Verify target node exists in ledger
-    let node_exists: Option<Option<DateTime<Utc>>> =
-        sqlx::query_scalar("SELECT revoked_at FROM nodes WHERE node_id = $1")
-            .bind(&node_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    // Verify target node exists, is active, and fetch any pinned Ed25519 public key
+    let node_row = sqlx::query("SELECT revoked_at, public_key FROM nodes WHERE node_id = $1")
+        .bind(&node_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
-    match node_exists {
+    let pinned_public_key: Option<String> = match node_row {
         None => {
             return Err(HubError::NotFound(format!(
                 "target node_id '{node_id}' is not registered in Hub"
             )));
         }
-        Some(Some(_revoked)) => {
-            return Err(HubError::Forbidden(format!(
-                "target node_id '{node_id}' has been revoked"
-            )));
+        Some(row) => {
+            let revoked: Option<DateTime<Utc>> = row.get("revoked_at");
+            if revoked.is_some() {
+                return Err(HubError::Forbidden(format!(
+                    "target node_id '{node_id}' has been revoked"
+                )));
+            }
+            row.get("public_key")
         }
-        Some(None) => {}
-    }
+    };
+
+    let signature_verified = match preverified_signature {
+        Some(verified) => verified,
+        None => {
+            let status = verify_push_signature(
+                &node_id,
+                &payload.items,
+                &payload.events,
+                payload.public_key.as_deref(),
+                payload.signature.as_deref(),
+                pinned_public_key.as_deref(),
+            )
+            .map_err(|e| HubError::Forbidden(format!("Ed25519 verification failed: {e}")))?;
+            matches!(status, SignatureStatus::Verified { .. })
+        }
+    };
 
     // 1. Canonical SKU upsert for all items included in payload
     let mut sku_by_local_item_id: HashMap<Uuid, String> = HashMap::new();
@@ -190,12 +248,10 @@ pub async fn ingest_push_batch(
         .execute(&mut *tx)
         .await?;
 
-        let row = sqlx::query(
-            "SELECT id, sku, name, unit, created_at FROM items WHERE sku = $1",
-        )
-        .bind(&sku)
-        .fetch_one(&mut *tx)
-        .await?;
+        let row = sqlx::query("SELECT id, sku, name, unit, created_at FROM items WHERE sku = $1")
+            .bind(&sku)
+            .fetch_one(&mut *tx)
+            .await?;
 
         let canonical = Item {
             id: row.get("id"),
@@ -321,6 +377,7 @@ pub async fn ingest_push_batch(
         duplicate_event_ids,
         rejected_events,
         canonical_items,
+        signature_verified,
     })
 }
 
@@ -328,9 +385,7 @@ pub async fn pull_items_since(
     pool: &PgPool,
     since: Option<DateTime<Utc>>,
 ) -> std::result::Result<PullResponse, HubError> {
-    let server_time: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
-        .fetch_one(pool)
-        .await?;
+    let server_time: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()").fetch_one(pool).await?;
 
     let rows = if let Some(ts) = since {
         sqlx::query(
@@ -413,15 +468,17 @@ pub async fn query_inventory(
         let node_balance: Decimal = row.get::<Decimal, _>("node_balance").normalize();
         let last_event_at: Option<DateTime<Utc>> = row.get("last_event_at");
 
-        let entry = grouped.entry(sku.clone()).or_insert_with(|| InventoryItemDto {
-            item_id,
-            sku,
-            name,
-            unit,
-            total_balance: Decimal::ZERO,
-            has_negative_node: false,
-            by_node: Vec::new(),
-        });
+        let entry = grouped
+            .entry(sku.clone())
+            .or_insert_with(|| InventoryItemDto {
+                item_id,
+                sku,
+                name,
+                unit,
+                total_balance: Decimal::ZERO,
+                has_negative_node: false,
+                by_node: Vec::new(),
+            });
 
         if let Some(nid) = node_id {
             entry.total_balance = (entry.total_balance + node_balance).normalize();

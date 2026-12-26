@@ -60,7 +60,7 @@ Cloud-dependent warehouse and inventory tools break down immediately when connec
 | **Long Outages & Slow Links** | Pending events are pushed in ordered chunks (default `500` events per request) with optional `gzip` compression and explicit HTTP timeouts. |
 | **Thundering Herd After Link Recovery** | `kestrel daemon` uses **jittered exponential backoff** so dozens of field nodes do not overwhelm the Hub simultaneously when connectivity returns. |
 | **Raspberry Pi Clock Drift (No RTC)** | `GET /api/v1/sync/pull` advances the Edge cursor using the **Hub's authoritative `server_time`**, never the Edge device's local clock. |
-| **Compromised Field Devices** | Bearer tokens are stored strictly as cryptographic hashes (`SHA-256`) and verified in constant time. Edge tokens are bound to their `node_id` (preventing cross-node spoofing) and can be rotated or revoked instantly. |
+| **Compromised Field Devices & Tampered USB Drives** | Bearer tokens are stored strictly as cryptographic hashes (`SHA-256`) and verified in constant time; Edge tokens are bound to their `node_id` and can be revoked instantly. Every Edge node generates an **Ed25519 keypair** on `init` and cryptographically signs both HTTP pushes and Sneakernet USB batches—when pinned on the Hub (`node set-key`), unsigned or tampered batches are rejected immediately. |
 | **Floating-Point Rounding Drift** | Domain arithmetic uses exact fixed-point decimals (`rust_decimal` / PostgreSQL `NUMERIC(18, 4)`) so fractional supplies (liters of fuel, kg of medical/food supplies) never suffer binary float drift (`0.1 + 0.2 != 0.3`). |
 | **Emergency Consumption Before Resupply Entry** | Negative stock balances are permitted by default with prominent operator warnings (preventing software from blocking critical field dispatch), with an optional `--no-negative` strict mode for central depots. |
 
@@ -263,19 +263,23 @@ erDiagram
 
 ```text
 kestrel/
+├── .github/workflows/
+│   ├── ci.yml                  # Formatting, Clippy, unit/integration tests, Docker build check
+│   └── release.yml             # Cross-compiled Linux x86_64 & ARM64 (Raspberry Pi) binaries + SHA256SUMS
 ├── Cargo.toml                  # Cargo Workspace definition & shared dependencies
 ├── Dockerfile.hub              # Multi-stage non-root container build for kestrel-hub
 ├── docker-compose.yml          # Complete local stack: PostgreSQL 16 + kestrel-hub
 ├── README.md                   # Public documentation (EN-US)
 ├── crates/
-│   ├── kestrel-core/           # Pure domain models, exact decimal math, DTOs, SHA-256 envelopes
-│   ├── kestrel-edge/           # Single-binary field CLI + resilient background sync daemon (SQLite WAL)
+│   ├── kestrel-core/           # Pure domain models, exact decimal math, DTOs, Ed25519 crypto, SHA-256 envelopes
+│   ├── kestrel-edge/           # Single-binary field CLI + daemon + embedded offline Web UI (SQLite WAL + rust-embed)
 │   └── kestrel-hub/            # Central REST API server (Axum + PostgreSQL) + admin CLI
 └── migrations/
     ├── edge/
     │   └── 001_init.sql        # Embedded SQLite schema
     └── hub/
-        └── 001_init.sql        # Embedded PostgreSQL 16 schema
+        ├── 001_init.sql        # Embedded PostgreSQL 16 schema
+        └── 002_ed25519_public_key.sql # Ed25519 public key pinning per node
 ```
 
 ### Tech Stack
@@ -397,7 +401,7 @@ kestrel sync \
   --hub-url http://localhost:8080
 ```
 
-Or run the **resilient background daemon** (ideal for `systemd` on a Raspberry Pi or mini-PC):
+Or run the **resilient background daemon** with the **embedded offline tablet Web UI** served over local LAN (ideal for `systemd` on a Raspberry Pi or mini-PC):
 
 ```bash
 kestrel daemon \
@@ -405,7 +409,27 @@ kestrel daemon \
   --hub-url http://localhost:8080 \
   --token-file /etc/kestrel/node.token \
   --interval 30s \
-  --max-backoff 5m
+  --max-backoff 5m \
+  --ui-bind 0.0.0.0:3000
+```
+
+For completely air-gapped depots (without a Hub URL), serve the bilingual (**EN / Українська**) offline tablet dashboard standalone:
+
+```bash
+kestrel ui --db ./kestrel.db --bind 0.0.0.0:3000
+# Open http://<raspberry-pi-lan-ip>:3000 on any local tablet (zero internet required)
+```
+
+To enforce **Ed25519 cryptographic chain-of-custody verification** on the Hub:
+
+```bash
+# 1. Print the Edge node's Ed25519 public key
+kestrel key show --db ./kestrel.db
+
+# 2. Pin it on the Hub (subsequent pushes and USB imports MUST carry a valid Ed25519 signature)
+docker compose exec hub kestrel-hub node set-key \
+  --node-id edge-kharkiv-01 \
+  --public-key <64-char-hex-public-key>
 ```
 
 Check the consolidated multi-node inventory on the Hub:
@@ -451,7 +475,9 @@ Global flags: `--db <PATH>` (`KESTREL_DB`, default `./kestrel.db`), `--json`, `-
 
 | Command | Description |
 | :--- | :--- |
-| `kestrel init --node-id <id> --db <path>` | Creates SQLite DB, enables WAL + crash-safety PRAGMAs, runs embedded migrations, stores `node_id`. |
+| `kestrel init --node-id <id> --db <path>` | Creates SQLite DB, enables WAL + crash-safety PRAGMAs, runs embedded migrations, binds `node_id`, and generates an Ed25519 keypair. |
+| `kestrel key show` | Prints the node's Ed25519 public key (64-char hex) for pinning on the Hub. |
+| `kestrel ui --bind <addr>` | Serves the embedded offline bilingual (EN / Українська) tablet Web UI over local LAN with zero internet dependency. |
 | `kestrel item add --sku <sku> --name <name> --unit <unit>` | Adds an item to the local catalog with a locally generated UUIDv7. |
 | `kestrel item list [--search <text>]` | Lists local catalog items. |
 | `kestrel stock move --sku <sku> --qty <n> --reason <r> [--note <text>] [--no-negative]` | Appends an immutable stock event (`synced = 0`). Reasons: `RESUPPLY`, `CONSUMED`, `DAMAGED`, `ADJUST`. |
@@ -461,14 +487,15 @@ Global flags: `--db <PATH>` (`KESTREL_DB`, default `./kestrel.db`), `--json`, `-
 | `kestrel ack --in <receipt.json>` | Validates a Hub receipt checksum and marks acknowledged events as `synced = 1`. |
 | `kestrel relay --file <batch.json> --hub-url <url> [--receipt-out <file>]` | Uploads a Sneakernet `batch.json` file to the Hub over HTTP. |
 | `kestrel sync --hub-url <url> [--batch-size 500]` | Executes one chunked Push + cursor-based Pull cycle. |
-| `kestrel daemon --hub-url <url> [--interval 30s] [--max-backoff 5m]` | Continuous background sync worker with jittered exponential backoff and graceful shutdown. |
+| `kestrel daemon --hub-url <url> [--interval 30s] [--max-backoff 5m] [--ui-bind 0.0.0.0:3000]` | Continuous background sync worker with jittered exponential backoff, graceful shutdown, and optional embedded local Web UI. |
 
 ### `kestrel-hub` (Central Hub binary)
 
 | Command | Description |
 | :--- | :--- |
 | `kestrel-hub serve` | Runs embedded PostgreSQL migrations and starts the Axum REST API server. |
-| `kestrel-hub node add --node-id <id> --name <name> [--role edge\|relay]` | Registers a node, stores SHA-256 hash of a new 256-bit Bearer token, prints raw token once. |
+| `kestrel-hub node add --node-id <id> --name <name> [--role edge\|relay] [--public-key <hex>]` | Registers a node, stores SHA-256 hash of a new 256-bit Bearer token (plus optional pinned Ed25519 key), prints raw token once. |
+| `kestrel-hub node set-key --node-id <id> --public-key <hex>` | Pins or updates a node's Ed25519 public key to enforce cryptographic batch verification. |
 | `kestrel-hub node list` | Lists registered nodes, roles, status, and `last_seen_at`. |
 | `kestrel-hub node rotate --node-id <id>` | Rotates a node's Bearer token immediately. |
 | `kestrel-hub node revoke --node-id <id>` | Revokes access for a lost or compromised field node immediately. |
@@ -581,12 +608,12 @@ Before deploying to field depots, validate Kestrel's core guarantees locally:
 
 ---
 
-## Roadmap
+## Roadmap & Implemented Releases
 
-- **`v1.0` (Current MVP)**: Offline-first `kestrel-edge` (SQLite WAL + CLI + resilient daemon), `kestrel-hub` (Axum + PostgreSQL 16 + Docker Compose), chunked idempotent sync, and Sneakernet USB export/relay/import/ack.
-- **`v1.1` — Embedded Local Web UI**: Lightweight static web dashboard served directly from `kestrel daemon` via `axum` + `rust-embed` so field operators can inspect inventory on local-LAN tablets without internet access.
-- **`v1.2` — Automated ARM64 Cross-Compilation**: GitHub Actions release pipeline producing ready-to-run static binaries for Raspberry Pi (`aarch64-unknown-linux-musl`) and Linux servers (`x86_64-unknown-linux-musl`).
-- **`v2.0` — Ed25519 Cryptographic Batch Signing**: Sign every Edge event/batch with per-node Ed25519 private keys to guarantee tamper-evident chain of custody even over untrusted USB couriers.
+- **`v1.0` (Implemented)**: Offline-first `kestrel-edge` (SQLite WAL + CLI + resilient daemon), `kestrel-hub` (Axum + PostgreSQL 16 + Docker Compose), chunked idempotent sync, and Sneakernet USB export/relay/import/ack.
+- **`v1.1` — Embedded Local Web UI (Implemented)**: Zero-CDN bilingual (**English / Українська**) field dashboard embedded directly into `kestrel-edge` via `axum` + `rust-embed` (`kestrel ui` and `kestrel daemon --ui-bind`), enabling local-LAN tablet inspection, offline stock movements, and one-click signed USB batch downloads without internet.
+- **`v1.2` — Automated ARM64 Cross-Compilation CI/CD (Implemented)**: GitHub Actions workflows ([ci.yml](.github/workflows/ci.yml) and [release.yml](.github/workflows/release.yml)) testing formatting/Clippy/Docker and releasing static & glibc binaries for Raspberry Pi (`aarch64-unknown-linux-gnu` / `musl`) and Linux x86_64 with `SHA256SUMS.txt`.
+- **`v2.0` — Ed25519 Cryptographic Batch Signing (Implemented)**: Per-node Ed25519 keypairs generated at `kestrel init`, domain-separated cryptographic signatures attached to both HTTP sync pushes and Sneakernet USB `batch.json` bundles, and strict public key pinning on `kestrel-hub` (`node set-key`) to guarantee tamper-evident chain of custody even across untrusted USB couriers.
 
 ---
 

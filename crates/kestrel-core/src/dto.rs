@@ -25,6 +25,10 @@ pub struct PushRequest {
     #[serde(default)]
     pub items: Vec<Item>,
     pub events: Vec<PushEventDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +46,8 @@ pub struct PushResponse {
     pub rejected_events: Vec<RejectedEventDto>,
     #[serde(default)]
     pub canonical_items: Vec<Item>,
+    #[serde(default)]
+    pub signature_verified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

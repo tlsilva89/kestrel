@@ -1,3 +1,4 @@
+pub mod crypto;
 pub mod domain;
 pub mod dto;
 pub mod error;
@@ -5,6 +6,11 @@ pub mod math;
 pub mod sneakernet;
 pub mod validation;
 
+pub use crypto::{
+    compute_push_digest, generate_ed25519_keypair, public_key_from_secret_hex, sign_push_body,
+    sign_sneakernet_digest, validate_ed25519_public_key, verify_push_signature,
+    verify_sneakernet_signature, SignatureStatus,
+};
 pub use domain::{BalanceSummary, Item, NodeRole, StockEvent, StockReason};
 pub use dto::{
     HealthResponse, InventoryItemDto, InventoryResponse, NodeBalanceDto, PullResponse,

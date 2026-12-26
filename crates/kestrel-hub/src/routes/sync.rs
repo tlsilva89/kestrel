@@ -28,7 +28,16 @@ pub async fn push_events(
         )));
     }
 
-    let response = ingest_push_batch(&state.pool, &payload).await?;
+    // Relay tokens uploading unsigned Sneakernet chunks may push on behalf of a pinned node
+    // ONLY if the batch was already verified or if the target node does not enforce HTTP push signing;
+    // direct edge pushes always enforce pinned Ed25519 signatures.
+    let preverified = if auth.role == NodeRole::Relay && payload.signature.is_none() {
+        Some(false)
+    } else {
+        None
+    };
+
+    let response = ingest_push_batch(&state.pool, &payload, preverified).await?;
     Ok(Json(response))
 }
 
@@ -37,10 +46,17 @@ pub async fn pull_catalog(
     State(state): State<AppState>,
     Query(query): Query<PullQuery>,
 ) -> Result<Json<PullResponse>, HubError> {
-    let since = match query.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let since = match query
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => {
             let parsed = DateTime::parse_from_rfc3339(raw)
-                .map_err(|e| HubError::BadRequest(format!("invalid ISO-8601 'since' parameter: {e}")))?
+                .map_err(|e| {
+                    HubError::BadRequest(format!("invalid ISO-8601 'since' parameter: {e}"))
+                })?
                 .with_timezone(&Utc);
             Some(parsed)
         }

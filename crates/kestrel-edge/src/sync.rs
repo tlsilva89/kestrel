@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use kestrel_core::{
-    ExportEnvelope, PullResponse, PushRequest, PushResponse, ReceiptEnvelope,
+    sign_push_body, ExportEnvelope, PullResponse, PushRequest, PushResponse, ReceiptEnvelope,
 };
 use reqwest::{Client, StatusCode};
 use serde::Serialize;
@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::atomic::write_atomic;
 use crate::backoff::next_backoff_delay;
 use crate::db::{
-    fetch_unsynced_batch, get_config, mark_events_synced, run_wal_checkpoint, set_config,
-    upsert_items_from_hub, CONFIG_LAST_PULL_SERVER_TIME, CONFIG_LAST_PUSH_AT,
+    ensure_node_keypair, fetch_unsynced_batch, get_config, mark_events_synced, run_wal_checkpoint,
+    set_config, upsert_items_from_hub, CONFIG_LAST_PULL_SERVER_TIME, CONFIG_LAST_PUSH_AT,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,10 +78,17 @@ pub async fn sync_once(
         }
 
         let batch_len = events.len();
+        let (secret_hex, _) = ensure_node_keypair(pool)
+            .await
+            .map_err(SyncError::Transient)?;
+        let (pub_hex, sig_hex) = sign_push_body(&secret_hex, &node_id, &items, &events)
+            .map_err(|e| SyncError::Transient(anyhow!(e)))?;
         let req_body = PushRequest {
             node_id,
             items,
             events,
+            public_key: Some(pub_hex),
+            signature: Some(sig_hex),
         };
 
         let resp = push_request(client, base_url, token, &req_body).await?;
@@ -239,7 +246,9 @@ pub async fn relay_batch_file(
         .with_context(|| format!("failed to read sneakernet file {}", file_path.display()))?;
     let envelope: ExportEnvelope = serde_json::from_slice(&raw)
         .with_context(|| format!("invalid JSON in sneakernet file {}", file_path.display()))?;
-    envelope.verify().context("sneakernet batch verification failed")?;
+    envelope
+        .verify()
+        .context("sneakernet batch verification failed")?;
 
     let base_url = hub_url.trim_end_matches('/');
     let chunk_size = batch_size.max(1);
@@ -257,6 +266,26 @@ pub async fn relay_batch_file(
 
     if envelope.events.is_empty() {
         info!("sneakernet batch contains 0 events; nothing to relay");
+    } else if envelope.events.len() <= chunk_size {
+        // Single-chunk relay preserves original Ed25519 signature metadata when present.
+        let req = PushRequest {
+            node_id: envelope.node_id.clone(),
+            items: envelope.items.clone(),
+            events: envelope.events.clone(),
+            public_key: None,
+            signature: None,
+        };
+        let resp = push_request(client, base_url, token, &req)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        report.pushed_chunks += 1;
+        report.accepted_events += resp.accepted_event_ids.len();
+        report.duplicate_events += resp.duplicate_event_ids.len();
+        report.rejected_events += resp.rejected_events.len();
+        last_server_time = resp.server_time;
+        report.server_time = Some(resp.server_time);
+        all_acked.extend(resp.accepted_event_ids);
+        all_acked.extend(resp.duplicate_event_ids);
     } else {
         for (idx, chunk) in envelope.events.chunks(chunk_size).enumerate() {
             let req = PushRequest {
@@ -267,6 +296,8 @@ pub async fn relay_batch_file(
                     Vec::new()
                 },
                 events: chunk.to_vec(),
+                public_key: None,
+                signature: None,
             };
 
             let resp = push_request(client, base_url, token, &req)
@@ -289,7 +320,10 @@ pub async fn relay_batch_file(
         let receipt = ReceiptEnvelope::new(envelope.node_id, last_server_time, all_acked);
         let bytes = serde_json::to_vec_pretty(&receipt)?;
         write_atomic(receipt_path, &bytes).with_context(|| {
-            format!("failed to write sneakernet receipt {}", receipt_path.display())
+            format!(
+                "failed to write sneakernet receipt {}",
+                receipt_path.display()
+            )
         })?;
     }
 
@@ -410,7 +444,10 @@ pub fn resolve_token(token: Option<String>, token_file: Option<&Path>) -> Result
         return Ok(trimmed);
     }
 
-    if let Some(t) = token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    if let Some(t) = token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
         return Ok(t);
     }
 

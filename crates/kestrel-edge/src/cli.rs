@@ -9,7 +9,12 @@ use std::path::PathBuf;
 )]
 pub struct Cli {
     /// Path to local SQLite database file
-    #[arg(long, global = true, env = "KESTREL_DB", default_value = "./kestrel.db")]
+    #[arg(
+        long,
+        global = true,
+        env = "KESTREL_DB",
+        default_value = "./kestrel.db"
+    )]
     pub db: PathBuf,
 
     /// Emit machine-readable JSON output
@@ -26,10 +31,22 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Initialize local SQLite database in WAL mode and bind node_id
+    /// Initialize local SQLite database in WAL mode, bind node_id, and generate Ed25519 keypair
     Init {
         #[arg(long, env = "KESTREL_NODE_ID")]
         node_id: String,
+    },
+
+    /// Inspect the node's Ed25519 cryptographic identity
+    Key {
+        #[command(subcommand)]
+        command: KeyCommands,
+    },
+
+    /// Serve the embedded offline tablet Web UI over local LAN (no internet required)
+    Ui {
+        #[arg(long, env = "KESTREL_UI_BIND", default_value = "0.0.0.0:3000")]
+        bind: String,
     },
 
     /// Manage local item catalog
@@ -80,7 +97,7 @@ pub enum Commands {
         batch_size: usize,
     },
 
-    /// Run continuously in the background with jittered exponential backoff
+    /// Run continuously in the background with jittered exponential backoff (and optional local Web UI)
     Daemon {
         #[command(flatten)]
         auth: HubConnectionArgs,
@@ -93,7 +110,17 @@ pub enum Commands {
 
         #[arg(long, default_value = "5m")]
         max_backoff: String,
+
+        /// Optional local LAN address to serve the embedded offline Web UI (e.g. 0.0.0.0:3000)
+        #[arg(long, env = "KESTREL_UI_BIND")]
+        ui_bind: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeyCommands {
+    /// Print this node's Ed25519 public key (64-char hex) for pinning on the Hub
+    Show,
 }
 
 #[derive(Debug, Args)]

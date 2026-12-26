@@ -1,0 +1,109 @@
+name: Release Binaries (Linux x86_64 & ARM64 Raspberry Pi)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-edge:
+    name: Build kestrel-edge (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            archive: kestrel-edge-linux-x86_64-gnu
+            use_zigbuild: false
+          - target: x86_64-unknown-linux-musl
+            archive: kestrel-edge-linux-x86_64-static-musl
+            use_zigbuild: true
+          - target: aarch64-unknown-linux-gnu
+            archive: kestrel-edge-linux-arm64-raspberrypi-gnu
+            use_zigbuild: true
+          - target: aarch64-unknown-linux-musl
+            archive: kestrel-edge-linux-arm64-raspberrypi-static-musl
+            use_zigbuild: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Zig & cargo-zigbuild (for cross-compilation)
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build kestrel-edge (native)
+        if: ${{ !matrix.use_zigbuild }}
+        run: cargo build --release --locked -p kestrel-edge --target ${{ matrix.target }}
+
+      - name: Build kestrel-edge (cross via cargo-zigbuild)
+        if: matrix.use_zigbuild
+        run: cargo zigbuild --release --locked -p kestrel-edge --target ${{ matrix.target }}
+
+      - name: Package release archive & checksum
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/kestrel dist/kestrel
+          chmod +x dist/kestrel
+          tar -C dist -czf ${{ matrix.archive }}.tar.gz kestrel
+          sha256sum ${{ matrix.archive }}.tar.gz > ${{ matrix.archive }}.tar.gz.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: |
+            ${{ matrix.archive }}.tar.gz
+            ${{ matrix.archive }}.tar.gz.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-edge
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        working-directory: release-artifacts
+        run: |
+          cat *.sha256 > SHA256SUMS.txt
+          rm -f *.sha256
+          ls -la
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-artifacts/*.tar.gz
+            release-artifacts/SHA256SUMS.txt

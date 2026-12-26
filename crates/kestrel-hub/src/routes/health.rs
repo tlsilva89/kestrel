@@ -7,9 +7,7 @@ use std::time::Duration;
 use crate::error::HubError;
 use crate::routes::AppState;
 
-pub async fn health_check(
-    State(state): State<AppState>,
-) -> Result<Json<HealthResponse>, HubError> {
+pub async fn health_check(State(state): State<AppState>) -> Result<Json<HealthResponse>, HubError> {
     let ping = tokio::time::timeout(
         Duration::from_secs(2),
         sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&state.pool),

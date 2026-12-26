@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+use crate::crypto::{sign_sneakernet_digest, verify_sneakernet_signature, SignatureStatus};
 use crate::domain::Item;
 use crate::dto::PushEventDto;
 use crate::error::KestrelCoreError;
@@ -39,21 +40,47 @@ pub struct ExportEnvelope {
     pub exported_at: DateTime<Utc>,
     pub node_id: String,
     pub payload_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
     pub items: Vec<Item>,
     pub events: Vec<PushEventDto>,
 }
 
 impl ExportEnvelope {
     pub fn new(node_id: String, items: Vec<Item>, events: Vec<PushEventDto>) -> Self {
-        let payload_sha256 = Self::compute_digest(SNEAKERNET_SCHEMA_VERSION, &node_id, &items, &events);
+        let payload_sha256 =
+            Self::compute_digest(SNEAKERNET_SCHEMA_VERSION, &node_id, &items, &events);
         Self {
             schema_version: SNEAKERNET_SCHEMA_VERSION,
             exported_at: Utc::now(),
             node_id,
             payload_sha256,
+            public_key: None,
+            signature: None,
             items,
             events,
         }
+    }
+
+    pub fn sign(&mut self, secret_key_hex: &str) -> Result<(), KestrelCoreError> {
+        let (pk, sig) = sign_sneakernet_digest(secret_key_hex, &self.payload_sha256)?;
+        self.public_key = Some(pk);
+        self.signature = Some(sig);
+        Ok(())
+    }
+
+    pub fn verify_signature(
+        &self,
+        pinned_public_key_hex: Option<&str>,
+    ) -> Result<SignatureStatus, KestrelCoreError> {
+        verify_sneakernet_signature(
+            &self.payload_sha256,
+            self.public_key.as_deref(),
+            self.signature.as_deref(),
+            pinned_public_key_hex,
+        )
     }
 
     pub fn verify(&self) -> Result<(), KestrelCoreError> {
@@ -63,8 +90,12 @@ impl ExportEnvelope {
                 SNEAKERNET_SCHEMA_VERSION,
             ));
         }
-        let expected =
-            Self::compute_digest(self.schema_version, &self.node_id, &self.items, &self.events);
+        let expected = Self::compute_digest(
+            self.schema_version,
+            &self.node_id,
+            &self.items,
+            &self.events,
+        );
         if !constant_time_hex_eq(&self.payload_sha256, &expected) {
             return Err(KestrelCoreError::ChecksumMismatch);
         }
@@ -83,7 +114,8 @@ impl ExportEnvelope {
             items,
             events,
         };
-        let bytes = serde_json::to_vec(&body).expect("serializing canonical export body never fails");
+        let bytes =
+            serde_json::to_vec(&body).expect("serializing canonical export body never fails");
         let mut hasher = Sha256::new();
         hasher.update(bytes);
         hex::encode(hasher.finalize())
@@ -141,13 +173,18 @@ impl ReceiptEnvelope {
         Ok(())
     }
 
-    fn compute_digest(schema_version: u32, node_id: &str, acknowledged_event_ids: &[Uuid]) -> String {
+    fn compute_digest(
+        schema_version: u32,
+        node_id: &str,
+        acknowledged_event_ids: &[Uuid],
+    ) -> String {
         let body = CanonicalReceiptBody {
             schema_version,
             node_id,
             acknowledged_event_ids,
         };
-        let bytes = serde_json::to_vec(&body).expect("serializing canonical receipt body never fails");
+        let bytes =
+            serde_json::to_vec(&body).expect("serializing canonical receipt body never fails");
         let mut hasher = Sha256::new();
         hasher.update(bytes);
         hex::encode(hasher.finalize())

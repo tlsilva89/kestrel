@@ -23,9 +23,9 @@ pub fn normalize_and_validate_sku(raw: &str) -> Result<String, KestrelCoreError>
     let normalized = raw.trim().to_ascii_uppercase();
     if normalized.is_empty()
         || normalized.len() > 64
-        || !normalized
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | '/'))
+        || !normalized.chars().all(|c| {
+            c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | '/')
+        })
     {
         return Err(KestrelCoreError::InvalidSku(raw.to_string()));
     }
@@ -61,20 +61,14 @@ pub fn validate_non_empty_text(
 }
 
 /// Parses a string quantity into a validated Decimal.
-pub fn parse_and_validate_qty(
-    raw: &str,
-    reason: StockReason,
-) -> Result<Decimal, KestrelCoreError> {
+pub fn parse_and_validate_qty(raw: &str, reason: StockReason) -> Result<Decimal, KestrelCoreError> {
     let qty = Decimal::from_str(raw.trim())
         .map_err(|_| KestrelCoreError::InvalidQuantity(raw.to_string()))?;
     validate_delta_qty(qty, reason)
 }
 
 /// Validates quantity non-zero, max 4 decimal places, and sign coherence with reason.
-pub fn validate_delta_qty(
-    qty: Decimal,
-    reason: StockReason,
-) -> Result<Decimal, KestrelCoreError> {
+pub fn validate_delta_qty(qty: Decimal, reason: StockReason) -> Result<Decimal, KestrelCoreError> {
     let normalized = qty.normalize();
 
     if normalized.is_zero() {
@@ -104,7 +98,10 @@ pub fn validate_delta_qty(
                 requirement: "delta_qty must be negative (< 0)",
             });
         }
-        StockReason::Adjust | StockReason::Resupply | StockReason::Consumed | StockReason::Damaged => {}
+        StockReason::Adjust
+        | StockReason::Resupply
+        | StockReason::Consumed
+        | StockReason::Damaged => {}
     }
 
     Ok(normalized)
@@ -116,15 +113,24 @@ mod tests {
 
     #[test]
     fn sku_normalization_and_validation() {
-        assert_eq!(normalize_and_validate_sku("  med-tq-01 ").unwrap(), "MED-TQ-01");
-        assert_eq!(normalize_and_validate_sku("fuel/dsl_01.a").unwrap(), "FUEL/DSL_01.A");
+        assert_eq!(
+            normalize_and_validate_sku("  med-tq-01 ").unwrap(),
+            "MED-TQ-01"
+        );
+        assert_eq!(
+            normalize_and_validate_sku("fuel/dsl_01.a").unwrap(),
+            "FUEL/DSL_01.A"
+        );
         assert!(normalize_and_validate_sku("").is_err());
         assert!(normalize_and_validate_sku("BAD SKU").is_err());
     }
 
     #[test]
     fn node_id_validation() {
-        assert_eq!(validate_node_id("edge-kharkiv-01").unwrap(), "edge-kharkiv-01");
+        assert_eq!(
+            validate_node_id("edge-kharkiv-01").unwrap(),
+            "edge-kharkiv-01"
+        );
         assert!(validate_node_id("a").is_err());
         assert!(validate_node_id("edge kharkiv").is_err());
     }

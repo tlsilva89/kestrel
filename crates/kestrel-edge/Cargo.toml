@@ -10,12 +10,15 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
 humantime.workspace = true
 kestrel-core = { path = "../kestrel-core" }
+mime_guess.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rust-embed.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true

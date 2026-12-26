@@ -1,18 +1,18 @@
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use kestrel_core::{
-    parse_and_validate_qty, ExportEnvelope, ReceiptEnvelope, StockReason,
-};
+use kestrel_core::{parse_and_validate_qty, ReceiptEnvelope, StockReason};
 use kestrel_edge::atomic::write_atomic;
-use kestrel_edge::cli::{Cli, Commands, ItemCommands, StockCommands};
+use kestrel_edge::cli::{Cli, Commands, ItemCommands, KeyCommands, StockCommands};
 use kestrel_edge::db::{
-    add_item, fetch_unsynced_batch, get_balances, get_history, init_node, list_items,
-    mark_events_synced, open_edge_pool, record_stock_move, require_node_id,
+    add_item, build_signed_export_envelope, ensure_node_keypair, get_balances, get_history,
+    init_node, list_items, mark_events_synced, open_edge_pool, record_stock_move, require_node_id,
 };
 use kestrel_edge::sync::{
     build_http_client, relay_batch_file, resolve_token, run_daemon, sync_once, SyncError,
 };
+use kestrel_edge::web::serve_edge_ui;
 use serde_json::json;
+use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::str::FromStr;
 use tracing_subscriber::EnvFilter;
@@ -47,13 +47,14 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Init { node_id } => {
             let pool = open_edge_pool(&cli.db, true).await?;
-            let id = init_node(&pool, &node_id).await?;
+            let (id, public_key) = init_node(&pool, &node_id).await?;
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "status": "initialized",
                         "node_id": id,
+                        "ed25519_public_key": public_key,
                         "db": cli.db.display().to_string(),
                         "journal_mode": "WAL"
                     }))?
@@ -64,7 +65,40 @@ async fn run(cli: Cli) -> Result<()> {
                     id,
                     cli.db.display()
                 );
+                println!("Ed25519 Public Key (pin on Hub with `kestrel-hub node set-key`):");
+                println!("{public_key}");
             }
+        }
+
+        Commands::Key { command } => {
+            let pool = open_edge_pool(&cli.db, false).await?;
+            let node_id = require_node_id(&pool).await?;
+            let (_, public_key) = ensure_node_keypair(&pool).await?;
+            match command {
+                KeyCommands::Show => {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "node_id": node_id,
+                                "ed25519_public_key": public_key
+                            }))?
+                        );
+                    } else {
+                        println!("node_id: {node_id}");
+                        println!("ed25519_public_key: {public_key}");
+                    }
+                }
+            }
+        }
+
+        Commands::Ui { bind } => {
+            let pool = open_edge_pool(&cli.db, false).await?;
+            let _ = require_node_id(&pool).await?;
+            let addr: SocketAddr = bind
+                .parse()
+                .with_context(|| format!("invalid --bind address '{bind}'"))?;
+            serve_edge_ui(pool, addr).await?;
         }
 
         Commands::Item { command } => {
@@ -205,10 +239,9 @@ async fn run(cli: Cli) -> Result<()> {
 
         Commands::Export { out } => {
             let pool = open_edge_pool(&cli.db, false).await?;
-            let (node_id, items, events) = fetch_unsynced_batch(&pool, None).await?;
-            let event_count = events.len();
-            let item_count = items.len();
-            let envelope = ExportEnvelope::new(node_id, items, events);
+            let envelope = build_signed_export_envelope(&pool).await?;
+            let event_count = envelope.events.len();
+            let item_count = envelope.items.len();
             let bytes = serde_json::to_vec_pretty(&envelope)?;
             write_atomic(&out, &bytes)
                 .with_context(|| format!("failed to write export bundle {}", out.display()))?;
@@ -222,12 +255,14 @@ async fn run(cli: Cli) -> Result<()> {
                         "items_exported": item_count,
                         "events_exported": event_count,
                         "payload_sha256": envelope.payload_sha256,
+                        "ed25519_signed": envelope.signature.is_some(),
+                        "ed25519_public_key": envelope.public_key,
                         "events_marked_synced": false
                     }))?
                 );
             } else {
                 println!(
-                    "Exported {} pending events ({} catalog items) to {} [sha256: {}]",
+                    "Exported {} pending events ({} catalog items) to {} [sha256: {}, ed25519_signed: true]",
                     event_count,
                     item_count,
                     out.display(),
@@ -336,6 +371,7 @@ async fn run(cli: Cli) -> Result<()> {
             batch_size,
             interval,
             max_backoff,
+            ui_bind,
         } => {
             let pool = open_edge_pool(&cli.db, false).await?;
             let _ = require_node_id(&pool).await?;
@@ -344,15 +380,34 @@ async fn run(cli: Cli) -> Result<()> {
                 .with_context(|| format!("invalid --interval '{interval}'"))?;
             let max_backoff_dur = humantime::parse_duration(&max_backoff)
                 .with_context(|| format!("invalid --max-backoff '{max_backoff}'"))?;
-            run_daemon(
-                &pool,
-                &auth.hub_url,
-                &token,
-                batch_size,
-                interval_dur,
-                max_backoff_dur,
-            )
-            .await?;
+
+            if let Some(bind_raw) = ui_bind {
+                let ui_addr: SocketAddr = bind_raw
+                    .parse()
+                    .with_context(|| format!("invalid --ui-bind address '{bind_raw}'"))?;
+                let ui_pool = pool.clone();
+                tokio::try_join!(
+                    run_daemon(
+                        &pool,
+                        &auth.hub_url,
+                        &token,
+                        batch_size,
+                        interval_dur,
+                        max_backoff_dur,
+                    ),
+                    serve_edge_ui(ui_pool, ui_addr)
+                )?;
+            } else {
+                run_daemon(
+                    &pool,
+                    &auth.hub_url,
+                    &token,
+                    batch_size,
+                    interval_dur,
+                    max_backoff_dur,
+                )
+                .await?;
+            }
         }
     }
 

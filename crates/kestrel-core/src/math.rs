@@ -34,7 +34,11 @@ pub fn aggregate_balances(
     let mut summaries: Vec<BalanceSummary> = items
         .iter()
         .map(|item| {
-            let balance = totals.get(&item.id).copied().unwrap_or(Decimal::ZERO).normalize();
+            let balance = totals
+                .get(&item.id)
+                .copied()
+                .unwrap_or(Decimal::ZERO)
+                .normalize();
             BalanceSummary {
                 item_id: item.id,
                 sku: item.sku.clone(),

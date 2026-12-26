@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kestrel Edge — Offline Field Inventory</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo-dot"></span>
+      <div>
+        <h1>KESTREL EDGE</h1>
+        <p class="subtitle" data-i18n="subtitle">Offline-First Field Logistics Node</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <a class="btn btn-secondary" href="/api/edge/export" data-i18n="downloadBatch">Export Signed USB Batch</a>
+      <button id="langToggle" class="btn btn-outline" type="button">UA / EN</button>
+      <button id="refreshBtn" class="btn btn-primary" type="button" data-i18n="refresh">Refresh</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="stats-grid" id="statusGrid">
+      <article class="stat-card">
+        <span class="stat-label" data-i18n="nodeId">Node ID</span>
+        <strong class="stat-value mono" id="statNodeId">—</strong>
+        <small class="stat-sub mono" id="statPubKey">Ed25519: —</small>
+      </article>
+      <article class="stat-card">
+        <span class="stat-label" data-i18n="pendingSync">Pending Sync Events</span>
+        <strong class="stat-value" id="statPending">0</strong>
+        <small class="stat-sub" id="statLastPush">Last push: —</small>
+      </article>
+      <article class="stat-card">
+        <span class="stat-label" data-i18n="catalogItems">Catalog SKUs</span>
+        <strong class="stat-value" id="statItems">0</strong>
+        <small class="stat-sub" id="statLastPull">Last pull: —</small>
+      </article>
+      <article class="stat-card" id="negativeCard">
+        <span class="stat-label" data-i18n="negativeAlerts">Negative Stock Alerts</span>
+        <strong class="stat-value" id="statNegative">0</strong>
+        <small class="stat-sub" data-i18n="walMode">SQLite WAL + synchronous=FULL</small>
+      </article>
+    </section>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <section class="panel-grid">
+      <section class="panel">
+        <div class="panel-header">
+          <h2 data-i18n="stockBalances">Inventory Balances</h2>
+          <div class="controls">
+            <input id="searchInput" type="search" placeholder="Search SKU or name..." data-i18n-placeholder="searchPlaceholder" />
+            <label class="checkbox-label">
+              <input id="onlyNegativeChk" type="checkbox" />
+              <span data-i18n="onlyNegative">Negative only</span>
+            </label>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>SKU</th>
+                <th data-i18n="colName">Name</th>
+                <th class="num" data-i18n="colBalance">Balance</th>
+                <th data-i18n="colUnit">Unit</th>
+                <th class="num" data-i18n="colPending">Pending</th>
+                <th data-i18n="colAction">Action</th>
+              </tr>
+            </thead>
+            <tbody id="balancesBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <aside class="side-forms">
+        <section class="panel">
+          <h2 data-i18n="recordMove">Record Stock Movement</h2>
+          <form id="moveForm" class="stack-form">
+            <label>
+              <span>SKU</span>
+              <input name="sku" id="moveSku" required placeholder="MED-TQ-01" />
+            </label>
+            <div class="row-2">
+              <label>
+                <span data-i18n="qtyLabel">Delta Qty</span>
+                <input name="qty" id="moveQty" required placeholder="-2 or 50" />
+              </label>
+              <label>
+                <span data-i18n="reasonLabel">Reason</span>
+                <select name="reason" id="moveReason">
+                  <option value="CONSUMED">CONSUMED (-)</option>
+                  <option value="RESUPPLY">RESUPPLY (+)</option>
+                  <option value="DAMAGED">DAMAGED (-)</option>
+                  <option value="ADJUST">ADJUST (+/-)</option>
+                </select>
+              </label>
+            </div>
+            <label>
+              <span data-i18n="noteLabel">Field Note (UTF-8 / Українська)</span>
+              <input name="note" id="moveNote" placeholder="Бригада Б / Field team B" />
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="moveNoNegative" />
+              <span data-i18n="strictNoNeg">Block if balance drops below zero</span>
+            </label>
+            <button type="submit" class="btn btn-primary full" data-i18n="submitMove">Record Immutable Event</button>
+          </form>
+        </section>
+
+        <section class="panel">
+          <h2 data-i18n="addItem">Register New SKU Offline</h2>
+          <form id="itemForm" class="stack-form">
+            <label>
+              <span>SKU</span>
+              <input name="sku" id="itemSku" required placeholder="MED-IFAK-02" />
+            </label>
+            <label>
+              <span data-i18n="itemNameLabel">Name (EN / Українська)</span>
+              <input name="name" id="itemName" required placeholder="Аптечка IFAK Gen 2" />
+            </label>
+            <label>
+              <span data-i18n="unitLabel">Unit</span>
+              <input name="unit" id="itemUnit" required placeholder="unit / box / L / kg" />
+            </label>
+            <button type="submit" class="btn btn-secondary full" data-i18n="submitItem">Add Catalog Item</button>
+          </form>
+        </section>
+      </aside>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2 data-i18n="recentEvents">Recent Immutable Ledger Events</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th data-i18n="colTime">Timestamp (UTC)</th>
+              <th>SKU</th>
+              <th class="num" data-i18n="colDelta">Delta</th>
+              <th data-i18n="colReason">Reason</th>
+              <th data-i18n="colState">Sync State</th>
+              <th data-i18n="colNote">Note</th>
+            </tr>
+          </thead>
+          <tbody id="historyBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

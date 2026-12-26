@@ -19,11 +19,7 @@ pub async fn get_inventory(
     State(state): State<AppState>,
     Query(query): Query<InventoryQuery>,
 ) -> Result<Json<InventoryResponse>, HubError> {
-    let response = query_inventory(
-        &state.pool,
-        query.sku.as_deref(),
-        query.node_id.as_deref(),
-    )
-    .await?;
+    let response =
+        query_inventory(&state.pool, query.sku.as_deref(), query.node_id.as_deref()).await?;
     Ok(Json(response))
 }

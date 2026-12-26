@@ -1,9 +1,9 @@
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use kestrel_core::{
-    calculate_balance, new_uuid_v7, normalize_and_validate_sku, validate_delta_qty,
-    validate_node_id, validate_non_empty_text, BalanceSummary, Item, PushEventDto, StockEvent,
-    StockReason,
+    calculate_balance, generate_ed25519_keypair, new_uuid_v7, normalize_and_validate_sku,
+    public_key_from_secret_hex, validate_delta_qty, validate_node_id, validate_non_empty_text,
+    BalanceSummary, ExportEnvelope, Item, PushEventDto, StockEvent, StockReason,
 };
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -20,6 +20,8 @@ pub const CONFIG_NODE_ID: &str = "node_id";
 pub const CONFIG_INITIALIZED_AT: &str = "initialized_at";
 pub const CONFIG_LAST_PULL_SERVER_TIME: &str = "last_pull_server_time";
 pub const CONFIG_LAST_PUSH_AT: &str = "last_push_at";
+pub const CONFIG_ED25519_SECRET_KEY: &str = "ed25519_secret_key";
+pub const CONFIG_ED25519_PUBLIC_KEY: &str = "ed25519_public_key";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryRow {
@@ -89,7 +91,7 @@ pub async fn open_edge_pool(db_path: &Path, create_if_missing: bool) -> Result<S
     Ok(pool)
 }
 
-pub async fn init_node(pool: &SqlitePool, raw_node_id: &str) -> Result<String> {
+pub async fn init_node(pool: &SqlitePool, raw_node_id: &str) -> Result<(String, String)> {
     let node_id = validate_node_id(raw_node_id)?;
 
     if let Some(existing) = get_config(pool, CONFIG_NODE_ID).await? {
@@ -98,10 +100,12 @@ pub async fn init_node(pool: &SqlitePool, raw_node_id: &str) -> Result<String> {
                 "database is already initialized for node_id '{existing}'; refusing to overwrite with '{node_id}'"
             );
         }
-        return Ok(existing);
+        let (_, pub_key) = ensure_node_keypair(pool).await?;
+        return Ok((existing, pub_key));
     }
 
     let now = Utc::now().to_rfc3339();
+    let (secret_hex, public_hex) = generate_ed25519_keypair();
     let mut tx = pool.begin().await?;
     sqlx::query("INSERT INTO node_config (key, value) VALUES (?, ?)")
         .bind(CONFIG_NODE_ID)
@@ -113,9 +117,48 @@ pub async fn init_node(pool: &SqlitePool, raw_node_id: &str) -> Result<String> {
         .bind(&now)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("INSERT INTO node_config (key, value) VALUES (?, ?)")
+        .bind(CONFIG_ED25519_SECRET_KEY)
+        .bind(&secret_hex)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO node_config (key, value) VALUES (?, ?)")
+        .bind(CONFIG_ED25519_PUBLIC_KEY)
+        .bind(&public_hex)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
 
-    Ok(node_id)
+    Ok((node_id, public_hex))
+}
+
+/// Ensures the edge node has an Ed25519 keypair (auto-migrates older v1.0 DBs seamlessly).
+pub async fn ensure_node_keypair(pool: &SqlitePool) -> Result<(String, String)> {
+    if let Some(secret) = get_config(pool, CONFIG_ED25519_SECRET_KEY).await? {
+        let public = match get_config(pool, CONFIG_ED25519_PUBLIC_KEY).await? {
+            Some(pk) => pk,
+            None => {
+                let derived = public_key_from_secret_hex(&secret)?;
+                set_config(pool, CONFIG_ED25519_PUBLIC_KEY, &derived).await?;
+                derived
+            }
+        };
+        return Ok((secret, public));
+    }
+
+    let (secret_hex, public_hex) = generate_ed25519_keypair();
+    set_config(pool, CONFIG_ED25519_SECRET_KEY, &secret_hex).await?;
+    set_config(pool, CONFIG_ED25519_PUBLIC_KEY, &public_hex).await?;
+    Ok((secret_hex, public_hex))
+}
+
+/// Builds a cryptographically signed Sneakernet ExportEnvelope for all unsynced events.
+pub async fn build_signed_export_envelope(pool: &SqlitePool) -> Result<ExportEnvelope> {
+    let (node_id, items, events) = fetch_unsynced_batch(pool, None).await?;
+    let (secret_hex, _) = ensure_node_keypair(pool).await?;
+    let mut envelope = ExportEnvelope::new(node_id, items, events);
+    envelope.sign(&secret_hex)?;
+    Ok(envelope)
 }
 
 pub async fn get_config(pool: &SqlitePool, key: &str) -> Result<Option<String>> {
@@ -163,21 +206,23 @@ pub async fn add_item(
         created_at: Utc::now(),
     };
 
-    let res = sqlx::query(
-        "INSERT INTO items (id, sku, name, unit, created_at) VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(item.id.to_string())
-    .bind(&item.sku)
-    .bind(&item.name)
-    .bind(&item.unit)
-    .bind(item.created_at.to_rfc3339())
-    .execute(pool)
-    .await;
+    let res =
+        sqlx::query("INSERT INTO items (id, sku, name, unit, created_at) VALUES (?, ?, ?, ?, ?)")
+            .bind(item.id.to_string())
+            .bind(&item.sku)
+            .bind(&item.name)
+            .bind(&item.unit)
+            .bind(item.created_at.to_rfc3339())
+            .execute(pool)
+            .await;
 
     match res {
         Ok(_) => Ok(item),
         Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => {
-            bail!("item with SKU '{}' already exists in the local catalog", item.sku)
+            bail!(
+                "item with SKU '{}' already exists in the local catalog",
+                item.sku
+            )
         }
         Err(err) => Err(err.into()),
     }
@@ -282,7 +327,9 @@ pub async fn record_stock_move(
         .bind(&sku)
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| anyhow!("SKU '{sku}' not found in local catalog; run `kestrel item add` first"))?;
+        .ok_or_else(|| {
+            anyhow!("SKU '{sku}' not found in local catalog; run `kestrel item add` first")
+        })?;
     let item_id = Uuid::parse_str(&item_row.get::<String, _>("id"))?;
 
     let existing_deltas = sqlx::query("SELECT delta_qty FROM stock_events WHERE item_id = ?")
@@ -577,9 +624,13 @@ mod tests {
             .unwrap();
         assert_eq!(mode.to_ascii_lowercase(), "wal");
 
-        // Init node (idempotent for same id, rejects different id)
-        assert_eq!(init_node(&pool, "edge-kharkiv-01").await.unwrap(), "edge-kharkiv-01");
-        assert_eq!(init_node(&pool, "edge-kharkiv-01").await.unwrap(), "edge-kharkiv-01");
+        // Init node (idempotent for same id, generates Ed25519 keypair, rejects different id)
+        let (id1, pk1) = init_node(&pool, "edge-kharkiv-01").await.unwrap();
+        let (id2, pk2) = init_node(&pool, "edge-kharkiv-01").await.unwrap();
+        assert_eq!(id1, "edge-kharkiv-01");
+        assert_eq!(id2, "edge-kharkiv-01");
+        assert_eq!(pk1, pk2);
+        assert_eq!(pk1.len(), 64);
         assert!(init_node(&pool, "edge-other").await.is_err());
 
         // Add items with Cyrillic names
@@ -663,22 +714,22 @@ mod tests {
         assert!(balances[0].is_negative);
         assert_eq!(balances[0].unsynced_events, 2);
 
-        // Export Sneakernet batch (MUST keep synced = 0!)
-        let (node_id, items, events) = fetch_unsynced_batch(&pool, None).await.unwrap();
-        assert_eq!(node_id, "edge-kharkiv-01");
-        assert_eq!(items.len(), 2);
-        assert_eq!(events.len(), 5);
-
+        // Export signed Sneakernet batch (MUST keep synced = 0!)
         let export_path = dir.path().join("batch.json");
-        let envelope = ExportEnvelope::new(node_id.clone(), items, events.clone());
+        let envelope = build_signed_export_envelope(&pool).await.unwrap();
+        assert_eq!(envelope.node_id, "edge-kharkiv-01");
+        assert_eq!(envelope.items.len(), 2);
+        assert_eq!(envelope.events.len(), 5);
+        assert!(envelope.signature.is_some());
         write_atomic(&export_path, &serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
 
         let loaded: ExportEnvelope =
             serde_json::from_slice(&std::fs::read(&export_path).unwrap()).unwrap();
         loaded.verify().unwrap();
+        loaded.verify_signature(Some(&pk1)).unwrap();
 
         // Still unsynced until ACK!
-        let (_, _, still_unsynced) = fetch_unsynced_batch(&pool, None).await.unwrap();
+        let (node_id, _, still_unsynced) = fetch_unsynced_batch(&pool, None).await.unwrap();
         assert_eq!(still_unsynced.len(), 5);
 
         // Simulate receipt ACK for one event

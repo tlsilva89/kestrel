@@ -12,8 +12,8 @@ pub struct HubConfig {
 
 impl HubConfig {
     pub fn from_env() -> Result<Self> {
-        let database_url = env::var("DATABASE_URL")
-            .context("DATABASE_URL environment variable is required")?;
+        let database_url =
+            env::var("DATABASE_URL").context("DATABASE_URL environment variable is required")?;
 
         let bind_raw = env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
         let bind_addr: SocketAddr = bind_raw

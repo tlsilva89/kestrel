@@ -38,6 +38,21 @@ pub enum KestrelCoreError {
     #[error("sneakernet integrity check failed: SHA-256 checksum mismatch")]
     ChecksumMismatch,
 
+    #[error("invalid Ed25519 public key '{0}': expected 64-char hex encoded 32-byte key")]
+    InvalidPublicKey(String),
+
+    #[error("invalid Ed25519 secret key: expected 64-char hex encoded 32-byte key")]
+    InvalidSecretKey,
+
+    #[error("missing Ed25519 signature required by pinned Hub node key")]
+    MissingSignature,
+
+    #[error("Ed25519 public key does not match the node's pinned key on the Hub")]
+    PublicKeyMismatch,
+
+    #[error("Ed25519 cryptographic signature verification failed")]
+    InvalidSignature,
+
     #[error("arithmetic overflow while calculating stock balance")]
     ArithmeticOverflow,
 }
