@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use kestrel_core::{ExportEnvelope, NodeRole, PushRequest, ReceiptEnvelope, SignatureStatus};
+use kestrel_core::{ExportEnvelope, NodeRole};
 use kestrel_hub::config::HubConfig;
 use kestrel_hub::db::{
-    create_node, get_node_public_key, ingest_push_batch, list_nodes, open_hub_pool, revoke_node,
-    rotate_node_token, set_node_public_key,
+    create_node, list_nodes, open_hub_pool, revoke_node, rotate_node_token, set_node_public_key,
 };
 use kestrel_hub::routes::build_router;
+use kestrel_hub::sneakernet::{build_receipt, import_envelope};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -190,25 +190,8 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("failed to read sneakernet file {}", file.display()))?;
             let envelope: ExportEnvelope = serde_json::from_slice(&raw)
                 .with_context(|| format!("invalid JSON in {}", file.display()))?;
-            envelope
-                .verify()
-                .context("sneakernet batch SHA-256 verification failed")?;
 
-            let pinned_key = get_node_public_key(&pool, &envelope.node_id).await?;
-            let sig_status = envelope
-                .verify_signature(pinned_key.as_deref())
-                .context("sneakernet Ed25519 signature verification failed")?;
-            let sig_verified = matches!(sig_status, SignatureStatus::Verified { .. });
-
-            let req = PushRequest {
-                node_id: envelope.node_id.clone(),
-                items: envelope.items,
-                events: envelope.events,
-                public_key: envelope.public_key,
-                signature: envelope.signature,
-            };
-
-            let resp = ingest_push_batch(&pool, &req, Some(sig_verified))
+            let resp = import_envelope(&pool, envelope)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -222,9 +205,7 @@ async fn main() -> Result<()> {
             );
 
             if let Some(receipt_path) = receipt_out {
-                let mut acked = resp.accepted_event_ids;
-                acked.extend(resp.duplicate_event_ids);
-                let receipt = ReceiptEnvelope::new(resp.node_id, resp.server_time, acked);
+                let receipt = build_receipt(&resp);
                 write_atomic(&receipt_path, &serde_json::to_vec_pretty(&receipt)?)?;
                 println!("Saved receipt to {}", receipt_path.display());
             }

@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-core"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-edge"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1175,6 +1175,7 @@ dependencies = [
  "clap",
  "humantime",
  "kestrel-core",
+ "kestrel-hub",
  "mime_guess",
  "rand 0.8.8",
  "reqwest",
@@ -1193,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-hub"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "axum",

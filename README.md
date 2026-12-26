@@ -278,13 +278,20 @@ kestrel/
 ├── Cargo.toml                  # Cargo Workspace definition & shared dependencies
 ├── Dockerfile.hub              # Multi-stage non-root container build for kestrel-hub
 ├── docker-compose.yml          # Complete local stack: PostgreSQL 16 + kestrel-hub
+├── .env.example                # Environment template (copy to .env; .env is git-ignored)
+├── LICENSE-MIT                 # MIT license text
+├── LICENSE-APACHE              # Apache License 2.0 text
 ├── README.md                   # Public documentation (EN-US)
 ├── README.uk.md                # Public documentation (Ukrainian / Українська)
 ├── README.pt-BR.md             # Public documentation (Brazilian Portuguese / PT-BR)
 ├── crates/
 │   ├── kestrel-core/           # Pure domain models, exact decimal math, DTOs, Ed25519 crypto, SHA-256 envelopes
 │   ├── kestrel-edge/           # Single-binary field CLI + daemon + embedded offline Web UI (SQLite WAL + rust-embed)
+│   │   └── tests/
+│   │       └── chaos_convergence.rs  # End-to-end multi-node chaos & Sneakernet round-trip (needs PostgreSQL)
 │   └── kestrel-hub/            # Central REST API server (Axum + PostgreSQL) + admin CLI
+│       └── tests/
+│           └── hub_integration.rs    # Auth, anti-spoofing, idempotency, cursors, key pinning (needs PostgreSQL)
 └── migrations/
     ├── edge/
     │   └── 001_init.sql        # Embedded SQLite schema
@@ -385,6 +392,17 @@ kestrel stock balance --db ./kestrel.db
 
 ### B. Running the Central Hub (Docker Compose)
 
+First, create your environment file from the template and set a real password:
+
+```bash
+cp .env.example .env
+# Edit .env: replace POSTGRES_PASSWORD with a strong value, e.g. openssl rand -hex 32
+```
+
+`.env` is git-ignored and never committed. Compose falls back to safe development
+defaults if you skip this step, so the stack still starts — but **never expose a
+Hub beyond localhost without setting your own `POSTGRES_PASSWORD`**.
+
 Start PostgreSQL 16 and `kestrel-hub` with a single command:
 
 ```bash
@@ -403,7 +421,7 @@ Expected response:
 {
   "status": "ok",
   "database": "connected",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "server_time": "2026-12-26T15:35:00Z"
 }
 ```
@@ -622,7 +640,44 @@ All `/api/v1/*` endpoints require `Authorization: Bearer <token>`.
 
 ## Resilience, Security & Chaos Verification
 
-Before deploying to field depots, validate Kestrel's core guarantees locally:
+Every guarantee below is covered by an automated test, so none of it has to be
+taken on trust. The suites that need a database are `#[ignore]`d by default —
+a plain `cargo test --workspace` reports them as *ignored*, never as passing —
+and CI runs them on every push against a PostgreSQL 16 service container.
+
+```bash
+# Unit & offline tests: no database, no network, no Docker.
+cargo test --workspace
+
+# Database-backed suites: Hub API, auth, idempotency, chaos & Sneakernet.
+docker compose up -d postgres
+export KESTREL_TEST_DATABASE_URL="postgres://kestrel:kestrel_dev_password@localhost:5432/kestrel_hub"
+cargo test -p kestrel-hub  --test hub_integration    -- --include-ignored
+cargo test -p kestrel-edge --test chaos_convergence  -- --include-ignored
+```
+
+| Guarantee | Automated proof |
+| :--- | :--- |
+| Bearer auth: missing, malformed, unknown & revoked tokens all `401` | `hub_integration::protected_endpoints_reject_missing_invalid_and_revoked_tokens` |
+| `node_id` anti-spoofing (`403`), with relay nodes still allowed | `hub_integration::edge_token_cannot_spoof_events_for_another_node` |
+| Replaying a batch never duplicates a balance | `hub_integration::repeated_batches_are_idempotent_and_never_duplicate_balances` |
+| Offline nodes inventing the same SKU converge, catalog never forks | `hub_integration::offline_nodes_creating_the_same_sku_converge_canonically` |
+| Pull cursors follow the Hub clock and tolerate 72h edge drift | `hub_integration::pull_cursor_follows_server_clock_and_tolerates_edge_skew` |
+| Inventory aggregation, filters & negative-node flagging | `hub_integration::inventory_aggregates_filters_and_flags_negative_nodes` |
+| Pinned Ed25519 keys reject unsigned, tampered & foreign batches | `hub_integration::pinned_public_key_rejects_unsigned_tampered_and_foreign_batches` |
+| Bad events are rejected individually, never failing the whole batch | `hub_integration::malformed_events_are_rejected_without_failing_the_whole_batch` |
+| Batches for unregistered or revoked nodes are refused | `hub_integration::pushes_for_unregistered_or_revoked_target_nodes_are_refused` |
+| **Full chaos run**: two nodes offline → Hub returns → exact convergence | `chaos_convergence::two_offline_nodes_converge_exactly_after_the_hub_comes_back` |
+| **Sneakernet round trip**: export → import → receipt → ack, replay-safe | `chaos_convergence::sneakernet_usb_round_trip_never_acks_before_the_hub_confirms` |
+
+The chaos test is the end-to-end one: it drives the real edge sync client over
+real HTTP against a real Hub, proving that a failed sync never acks an event,
+that `0.1 + 0.2` is still exactly `0.3` after the SQLite → HTTP → `NUMERIC(18,4)`
+round trip, and that re-syncing adds nothing.
+
+### Manual verification
+
+To reproduce the same scenarios by hand against a live stack:
 
 1. **Idempotency Proof**:
    - Export or send the exact same JSON batch to `POST /api/v1/sync/push` twice.
@@ -650,9 +705,15 @@ Before deploying to field depots, validate Kestrel's core guarantees locally:
 
 ## License
 
+Copyright (c) 2026 Thiago Luciano.
+
 Dual-licensed under either of:
 
-- **MIT License**
-- **Apache License, Version 2.0**
+- **MIT License** — see [LICENSE-MIT](LICENSE-MIT)
+- **Apache License, Version 2.0** — see [LICENSE-APACHE](LICENSE-APACHE)
 
 at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this work by you, as defined in the Apache-2.0 license, shall
+be dual-licensed as above, without any additional terms or conditions.

@@ -357,6 +357,17 @@ kestrel stock balance --db ./kestrel.db
 
 ### Б. Запуск центрального сервера Hub (Docker Compose)
 
+Спочатку створіть файл середовища з шаблону та задайте справжній пароль
+(`.env` ігнорується Git і ніколи не комітиться):
+
+```bash
+cp .env.example .env
+# Відредагуйте .env: замініть POSTGRES_PASSWORD надійним значенням, напр.: openssl rand -hex 32
+```
+
+Якщо пропустити цей крок, Compose використає типові значення для розробки, але
+**ніколи не відкривайте Hub поза localhost без власного `POSTGRES_PASSWORD`**.
+
 ```bash
 docker compose up --build -d
 curl -s http://localhost:8080/health
@@ -468,6 +479,29 @@ kestrel ack --db ./kestrel.db --in /mnt/usb/edge-kharkiv-01.receipt.json
 
 ## Перевірка відмовостійкості, безпеки та хаос-тестування
 
+Кожна гарантія нижче покрита автоматизованим тестом. Набори, яким потрібна база
+даних, позначені `#[ignore]`: звичайний `cargo test --workspace` показує їх як
+*ignored*, а не як пройдені. CI запускає їх при кожному push проти сервісного
+контейнера PostgreSQL 16.
+
+```bash
+# Модульні та офлайн-тести: без бази даних, без мережі, без Docker.
+cargo test --workspace
+
+# Набори з базою даних: API Hub, автентифікація, ідемпотентність, хаос, Sneakernet.
+docker compose up -d postgres
+export KESTREL_TEST_DATABASE_URL="postgres://kestrel:kestrel_dev_password@localhost:5432/kestrel_hub"
+cargo test -p kestrel-hub  --test hub_integration    -- --include-ignored
+cargo test -p kestrel-edge --test chaos_convergence  -- --include-ignored
+```
+
+Хаос-тест є наскрізним: він керує справжнім клієнтом синхронізації Edge через
+справжній HTTP до справжнього Hub, доводячи, що невдала синхронізація ніколи не
+підтверджує подію, що `0.1 + 0.2` лишається точно `0.3` після шляху
+SQLite → HTTP → `NUMERIC(18,4)`, і що повторна синхронізація нічого не додає.
+
+### Перевірка вручну
+
 1. **Доказ ідемпотентності**: Надішліть однаковий JSON-пакет двічі — другий запит поверне всі ID у `duplicate_event_ids`, а залишок у `/api/v1/inventory` залишиться незмінним.
 2. **Хаос-тест із двома офлайн-вузлами**: Зупиніть Hub (`docker compose stop hub`), проведіть операції на двох незалежних вузлах Edge (включно зі створенням однакового `SKU` офлайн), запустіть Hub знову та переконайтеся у точній збіжності залишків.
 3. **Захист від підробки та компрометації**: Запити без токена або з відкликаним токеном отримують `401`; спроба підмінити `node_id` або надіслати непідписаний/змінений пакет для вузла із закріпленим Ed25519-ключем блокується (`403` / помилка верифікації).
@@ -485,4 +519,13 @@ kestrel ack --db ./kestrel.db --in /mnt/usb/edge-kharkiv-01.receipt.json
 
 ## Ліцензія
 
-Подвійна ліцензія на ваш вибір: **MIT License** або **Apache License, Version 2.0**.
+Copyright (c) 2026 Thiago Luciano.
+
+Подвійна ліцензія на ваш вибір:
+
+- **MIT License** — див. [LICENSE-MIT](LICENSE-MIT)
+- **Apache License, Version 2.0** — див. [LICENSE-APACHE](LICENSE-APACHE)
+
+Якщо ви прямо не зазначите інше, будь-який внесок, свідомо поданий для
+включення до цієї роботи, як це визначено ліцензією Apache-2.0, буде подвійно
+ліцензовано, як зазначено вище, без жодних додаткових умов.

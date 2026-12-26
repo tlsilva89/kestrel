@@ -357,6 +357,17 @@ kestrel stock balance --db ./kestrel.db
 
 ### B. Subindo o Servidor Central Hub (Docker Compose)
 
+Crie o arquivo de ambiente a partir do template e defina uma senha real
+(`.env` é ignorado pelo Git e nunca deve ser commitado):
+
+```bash
+cp .env.example .env
+# Edite .env: troque POSTGRES_PASSWORD por um valor forte, ex.: openssl rand -hex 32
+```
+
+O Compose usa defaults de desenvolvimento se você pular esse passo, mas **nunca
+exponha um Hub fora do localhost sem definir seu próprio `POSTGRES_PASSWORD`**.
+
 ```bash
 docker compose up --build -d
 curl -s http://localhost:8080/health
@@ -468,6 +479,29 @@ Todos os endpoints `/api/v1/*` exigem `Authorization: Bearer <token>`.
 
 ## Verificação de Resiliência, Segurança e Teste de Caos
 
+Todas as garantias abaixo têm teste automatizado. As suítes que dependem de banco
+são `#[ignore]` por padrão — um `cargo test --workspace` puro as reporta como
+*ignored*, nunca como aprovadas — e o CI as executa a cada push contra um
+container de serviço PostgreSQL 16.
+
+```bash
+# Testes unitários e offline: sem banco, sem rede, sem Docker.
+cargo test --workspace
+
+# Suítes com banco: API do Hub, auth, idempotência, caos e Sneakernet.
+docker compose up -d postgres
+export KESTREL_TEST_DATABASE_URL="postgres://kestrel:kestrel_dev_password@localhost:5432/kestrel_hub"
+cargo test -p kestrel-hub  --test hub_integration    -- --include-ignored
+cargo test -p kestrel-edge --test chaos_convergence  -- --include-ignored
+```
+
+O teste de caos é o ponta a ponta: ele dirige o cliente de sync real do edge por
+HTTP real contra um Hub real, provando que uma sincronização falha nunca marca
+evento como sincronizado, que `0.1 + 0.2` continua exatamente `0.3` após o
+trajeto SQLite → HTTP → `NUMERIC(18,4)`, e que ressincronizar não soma nada.
+
+### Verificação manual
+
 1. **Prova de Idempotência**: Envie o mesmo lote JSON duas vezes — o segundo envio retorna os IDs em `duplicate_event_ids` e o saldo em `/api/v1/inventory` não sofre duplicação.
 2. **Teste de Caos Multi-Nó Offline**: Pare o Hub (`docker compose stop hub`), opere dois nós Edge independentemente offline (inclusive cadastrando o mesmo `SKU` em ambos), religue o Hub, sincronize e valide a convergência exata.
 3. **Segurança & Anti-Fraude**: Requisições sem token ou revogadas retornam `401`; tentativas de spoofing de `node_id` ou lotes sem assinatura / adulterados para nós com Ed25519 fixado são bloqueados (`403` / erro de verificação).
@@ -485,4 +519,13 @@ Todos os endpoints `/api/v1/*` exigem `Authorization: Bearer <token>`.
 
 ## Licença
 
-Dupla licença à sua escolha: **MIT License** ou **Apache License, Version 2.0**.
+Copyright (c) 2026 Thiago Luciano.
+
+Dupla licença à sua escolha:
+
+- **MIT License** — veja [LICENSE-MIT](LICENSE-MIT)
+- **Apache License, Version 2.0** — veja [LICENSE-APACHE](LICENSE-APACHE)
+
+Salvo declaração explícita em contrário, qualquer contribuição submetida
+intencionalmente para inclusão neste trabalho, conforme definido na licença
+Apache-2.0, será duplamente licenciada como acima, sem termos adicionais.

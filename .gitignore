@@ -1,5 +1,4 @@
 # Internal AI development planning directory (never publish)
-# Internal AI development planning directory (never publish)
 .claude/
 
 # Rust build artifacts
@@ -17,34 +16,7 @@
 # Environment & secrets
 .env
 .env.*
-*.token
-
-# Sneakernet temporary dumps
-*.batch.json
-*.receipt.json
-batch.json
-receipt.json
-
-# OS / Editor
-.DS_Store
-*.swp
-*~
-
-# Rust build artifacts
-/target/
-**/*.rs.bk
-
-# Local SQLite edge databases & WAL/SHM journals
-*.db
-*.db-wal
-*.db-shm
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
-
-# Environment & secrets
-.env
-.env.*
+!.env.example
 *.token
 
 # Sneakernet temporary dumps

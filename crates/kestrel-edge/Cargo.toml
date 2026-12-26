@@ -30,4 +30,9 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# The end-to-end chaos test (tests/chaos_convergence.rs) drives the real edge
+# sync client against a real in-process Hub backed by PostgreSQL. These are
+# test-only: the shipped `kestrel` binary stays SQLite-only with no Postgres.
+kestrel-hub = { path = "../kestrel-hub" }
+sqlx = { workspace = true, features = ["sqlite", "postgres"] }
 tempfile.workspace = true
