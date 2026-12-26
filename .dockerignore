@@ -1,0 +1,13 @@
+.claude/
+.git/
+target/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+*.token
+*.batch.json
+*.receipt.json
+batch.json
+receipt.json
