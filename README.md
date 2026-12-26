@@ -2,8 +2,17 @@
 
 **Offline-First Inventory & Supply-Chain Synchronization Engine in Rust**
 
+<p align="left">
+  <strong>Languages:</strong>
+  <a href="README.md">English (EN-US)</a> ·
+  <a href="README.uk.md">Українська (UK)</a> ·
+  <a href="README.pt-BR.md">Português (PT-BR)</a>
+</p>
+
 > Built for mission-critical field logistics in Ukraine and other crisis or austere environments characterized by power blackouts, intermittent or jammed network links, modest edge hardware, and air-gapped forward depots.
 
+[![CI](https://github.com/tlsilva89/kestrel/actions/workflows/ci.yml/badge.svg)](https://github.com/tlsilva89/kestrel/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/tlsilva89/kestrel?label=release)](https://github.com/tlsilva89/kestrel/releases/latest)
 [![Language: Rust](https://img.shields.io/badge/language-Rust-orange.svg)](#tech-stack)
 [![Architecture: Offline-First](https://img.shields.io/badge/architecture-Offline--First%20%7C%20Event%20Sourcing-blue.svg)](#system-architecture)
 [![Edge DB: SQLite WAL](https://img.shields.io/badge/edge%20db-SQLite%20WAL-003B57.svg)](#data-model--event-sourcing)
@@ -270,6 +279,8 @@ kestrel/
 ├── Dockerfile.hub              # Multi-stage non-root container build for kestrel-hub
 ├── docker-compose.yml          # Complete local stack: PostgreSQL 16 + kestrel-hub
 ├── README.md                   # Public documentation (EN-US)
+├── README.uk.md                # Public documentation (Ukrainian / Українська)
+├── README.pt-BR.md             # Public documentation (Brazilian Portuguese / PT-BR)
 ├── crates/
 │   ├── kestrel-core/           # Pure domain models, exact decimal math, DTOs, Ed25519 crypto, SHA-256 envelopes
 │   ├── kestrel-edge/           # Single-binary field CLI + daemon + embedded offline Web UI (SQLite WAL + rust-embed)
@@ -307,7 +318,27 @@ kestrel/
 
 ### A. Deploying an Edge Field Node (100% Offline)
 
-Build the standalone optimized release binary:
+#### Option 1 — Download Pre-Built Static Binary (Recommended for Field Devices)
+
+Grab the latest verified single binary directly from [GitHub Releases](https://github.com/tlsilva89/kestrel/releases/latest) (no Rust toolchain or Docker required):
+
+```bash
+# Raspberry Pi 3/4/5 (ARM64 static musl binary — ~3.8 MB download)
+curl -fLO https://github.com/tlsilva89/kestrel/releases/latest/download/kestrel-edge-linux-arm64-raspberrypi-static-musl.tar.gz
+curl -fLO https://github.com/tlsilva89/kestrel/releases/latest/download/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf kestrel-edge-linux-arm64-raspberrypi-static-musl.tar.gz
+sudo mv kestrel /usr/local/bin/kestrel
+
+# Linux x86_64 servers & field laptops (static musl binary — ~4.0 MB download)
+curl -fLO https://github.com/tlsilva89/kestrel/releases/latest/download/kestrel-edge-linux-x86_64-static-musl.tar.gz
+curl -fLO https://github.com/tlsilva89/kestrel/releases/latest/download/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf kestrel-edge-linux-x86_64-static-musl.tar.gz
+sudo mv kestrel /usr/local/bin/kestrel
+```
+
+#### Option 2 — Build from Source
 
 ```bash
 cargo build --release -p kestrel-edge
