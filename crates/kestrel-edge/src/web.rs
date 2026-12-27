@@ -20,6 +20,10 @@ use crate::db::{
     CONFIG_LAST_PUSH_AT,
 };
 
+/// Folder, inside the embedded bundle, that holds every static asset.
+/// Kept in step with the `/assets/{*path}` route and with `index.html`.
+const ASSETS_DIR: &str = "assets";
+
 #[derive(RustEmbed)]
 #[folder = "ui/"]
 struct UiAssets;
@@ -100,9 +104,27 @@ async fn serve_index() -> Response {
     serve_embedded_file("index.html")
 }
 
+/// Serves a file from the embedded `ui/assets/` tree.
+///
+/// The URL namespace mirrors the folder layout one-to-one -- `/assets/js/api.js`
+/// is `ui/assets/js/api.js` -- so the path a browser requests is the path a
+/// maintainer edits.
+///
+/// Any segment that could climb out of the bundle is rejected outright. In
+/// release builds `rust-embed` resolves against a compiled-in map and a stray
+/// `..` simply misses, but in debug builds it reads from disk, where it would
+/// not. The guard keeps both builds behaving identically.
 async fn serve_asset(AxumPath(path): AxumPath<String>) -> Response {
     let clean = path.trim_start_matches('/');
-    serve_embedded_file(clean)
+
+    if clean
+        .split(['/', '\\'])
+        .any(|segment| segment == ".." || segment == ".")
+    {
+        return (StatusCode::NOT_FOUND, "asset not found").into_response();
+    }
+
+    serve_embedded_file(&format!("{ASSETS_DIR}/{clean}"))
 }
 
 fn serve_embedded_file(path: &str) -> Response {
@@ -303,12 +325,65 @@ mod tests {
             .await
             .unwrap();
         assert!(html.contains("KESTREL EDGE"));
-        let css = client
-            .get(format!("{base}/assets/styles.css"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(css.status(), StatusCode::OK);
+        assert!(
+            html.contains(r#"<script type="module" src="/assets/js/main.js">"#),
+            "index.html must boot the ES module entry point"
+        );
+
+        // The UI is an ES module graph: if any one module 404s, the browser
+        // silently renders an empty panel and only the console says why. Assert
+        // every file the graph imports is actually embedded and served, with a
+        // content type the browser will accept for a module import.
+        for (path, expected_mime) in [
+            ("css/styles.css", "text/css"),
+            ("js/main.js", "javascript"),
+            ("js/api.js", "javascript"),
+            ("js/dom.js", "javascript"),
+            ("js/i18n.js", "javascript"),
+            ("js/render.js", "javascript"),
+        ] {
+            let resp = client
+                .get(format!("{base}/assets/{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "embedded asset {path} must be served"
+            );
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                content_type.contains(expected_mime),
+                "{path} served as '{content_type}', expected to contain '{expected_mime}'"
+            );
+        }
+
+        // A path that escapes the embedded tree must 404, not leak the filesystem.
+        // The percent-encoded form matters most: a literal `../` is normalized
+        // away by the HTTP client, so only the encoded one actually reaches the
+        // handler with `..` intact and proves the guard is not a no-op.
+        for escape in [
+            "../../../etc/passwd",
+            "%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd",
+            "js/%2e%2e%2f%2e%2e%2findex.html",
+        ] {
+            let resp = client
+                .get(format!("{base}/assets/{escape}"))
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(
+                resp.status(),
+                StatusCode::OK,
+                "asset serving must never resolve outside the embedded bundle: {escape}"
+            );
+        }
 
         // 2. Add Ukrainian item & record move via local LAN API
         let add_resp = client

@@ -286,7 +286,18 @@ kestrel/
 ├── README.pt-BR.md             # Public documentation (Brazilian Portuguese / PT-BR)
 ├── crates/
 │   ├── kestrel-core/           # Pure domain models, exact decimal math, DTOs, Ed25519 crypto, SHA-256 envelopes
-│   ├── kestrel-edge/           # Single-binary field CLI + daemon + embedded offline Web UI (SQLite WAL + rust-embed)
+│   ├── kestrel-edge/           # Single-binary field CLI + daemon + embedded offline Web UI
+│   │   ├── src/                # CLI, SQLite WAL layer, sync engine, backoff, web server
+│   │   ├── ui/                 # Embedded offline panel; folder layout mirrors the URL namespace
+│   │   │   ├── index.html      #   served at /
+│   │   │   └── assets/         #   served at /assets/*  (zero CDN, zero build step)
+│   │   │       ├── css/styles.css
+│   │   │       └── js/         #   ES modules, no bundler
+│   │   │           ├── main.js     # entry point: state, event wiring, refresh loop
+│   │   │           ├── api.js      # every /api/edge/* endpoint, named once
+│   │   │           ├── render.js   # pure painters for each table/card region
+│   │   │           ├── i18n.js     # EN / Українська dictionary
+│   │   │           └── dom.js      # byId, HTML escaping, toasts
 │   │   └── tests/
 │   │       └── chaos_convergence.rs  # End-to-end multi-node chaos & Sneakernet round-trip (needs PostgreSQL)
 │   └── kestrel-hub/            # Central REST API server (Axum + PostgreSQL) + admin CLI
