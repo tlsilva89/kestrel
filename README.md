@@ -432,7 +432,7 @@ Expected response:
 {
   "status": "ok",
   "database": "connected",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "server_time": "2026-12-26T15:35:00Z"
 }
 ```

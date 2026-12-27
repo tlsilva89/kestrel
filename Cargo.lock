@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-core"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-edge"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-hub"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "axum",
